@@ -2826,7 +2826,11 @@ function updateUplinksPerSpineOptions() {
   }
 
   const prevOption = [...select.options].find(o => o.value === prev);
-  select.value = prevOption ? prev : '1';
+  if (prevOption) {
+    select.value = prev;
+  } else {
+    select.value = select.options[select.options.length - 1]?.value || '1';
+  }
 }
 
 function opticType(speed, tier, peerSpeed) {
@@ -3919,6 +3923,9 @@ function calculate() {
       spineRows.push(['Day-1 spine utilization', Math.round((leafPerPlane / spineLeafPP) * 100) + '%']);
     }
     switchHtml  = mkSection(iconServer(), 'Spine layer', spineRows);
+    if (currentMode === 'simple') {
+      switchHtml += '<div class="note-box">Auto-selected ' + bundleStr + ' uplink' + (bundleSize !== 1 ? 's' : '') + ' per spine (' + spinePerPlane + ' spines/plane, ' + totalSpine + ' total). Switch to <strong>Advanced</strong> mode to adjust spine count.</div>';
+    }
     if (spinePerPlane > minSpinePP) {
       const minTotal = minSpinePP * planes;
       const minBundle = Math.round(effUplinks / minSpinePP);
@@ -4127,6 +4134,9 @@ function calculate() {
       spineConnRows.push(['Day-1 utilization', Math.round((leaf1PerPlane / ssLeaf1PP) * 100) + '%']);
     }
     switchHtml  = mkSection(iconServer(), 'Super-spine layer', spineConnRows);
+    if (currentMode === 'simple') {
+      switchHtml += '<div class="note-box">Auto-selected ' + a2sBundleStr + ' uplink' + (a2sBundle !== 1 ? 's' : '') + ' per super-spine (' + spinePerPlane + ' super-spines/plane, ' + totalSpine + ' total). Switch to <strong>Advanced</strong> mode to adjust super-spine count.</div>';
+    }
     if (spinePerPlane > minSpinePP3) {
       const minTotal = minSpinePP3 * planes;
       const minBundle = Math.round(effUplinks / minSpinePP3);
