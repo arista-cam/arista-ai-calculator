@@ -995,6 +995,11 @@
             <input type="number" id="planes" min="1" max="8" value="1" oninput="syncBreakout(); autoSelectPlatforms()">
             <div class="hint">redundant fabrics</div>
           </div>
+          <div class="field">
+            <label>Rails <span class="info-tip" data-tip="Number of rails (leaf groups). Each rail serves the same GPU index across all nodes. Leaf count per plane is rounded up to a multiple of the rail count to match reference architectures."><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="none" stroke="currentColor" stroke-width="1.2"/><text x="8" y="12" text-anchor="middle" font-size="10" font-weight="600" font-style="italic" fill="currentColor">i</text></svg></span></label>
+            <input type="number" id="rail-count" min="1" max="32" value="1" oninput="clearResults(); autoSelectPlatforms()">
+            <div class="hint">fewer rails = fewer switches · more rails = optimized GPU traffic</div>
+          </div>
           <div id="switch-advanced-fields">
           <div class="field" id="single-tier-ports-row" style="display:none">
             <label>Ports per line card</label>
@@ -1002,11 +1007,6 @@
             <div class="hint">e.g. 36 for 800G, 32 for 1.6T</div>
           </div>
           <div class="field-row">
-            <div class="field">
-              <label>Rails <span class="info-tip" data-tip="Number of rails (leaf groups). Each rail serves the same GPU index across all nodes. Leaf count per plane is rounded up to a multiple of the rail count to match reference architectures."><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="none" stroke="currentColor" stroke-width="1.2"/><text x="8" y="12" text-anchor="middle" font-size="10" font-weight="600" font-style="italic" fill="currentColor">i</text></svg></span></label>
-              <input type="number" id="rail-count" min="1" max="32" value="1" oninput="clearResults(); autoSelectPlatforms()">
-              <div class="hint">leaf count multiple</div>
-            </div>
             <div class="field" id="oversub-field">
               <label>Down:Up ratio</label>
               <input type="number" id="oversub" min="0.25" max="4" step="0.25" value="1" oninput="clearResults(); updateUplinksPerSpineOptions()">
