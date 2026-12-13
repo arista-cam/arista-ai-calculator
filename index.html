@@ -2105,10 +2105,12 @@ function syncFESpineOptions() {
   const spSel = document.getElementById('fe-spine');
   const prev = spSel.value;
   spSel.innerHTML = '<option value="none">None (single-tier)</option>';
-  FE_SPINE_PLATFORMS.filter(p => p.speed === ulSpeed).forEach(p => {
-    const idx = FE_SPINE_PLATFORMS.indexOf(p);
-    spSel.innerHTML += '<option value="' + idx + '">' + esc(p.desc) + '</option>';
-  });
+  if (leaf && leaf.uplinkPorts > 0) {
+    FE_SPINE_PLATFORMS.filter(p => p.speed === ulSpeed).forEach(p => {
+      const idx = FE_SPINE_PLATFORMS.indexOf(p);
+      spSel.innerHTML += '<option value="' + idx + '">' + esc(p.desc) + '</option>';
+    });
+  }
   if (spSel.querySelector('option[value="' + prev + '"]')) spSel.value = prev;
   else if (leaf && leaf.uplinkPorts > 0) spSel.selectedIndex = 1;
   else spSel.value = 'none';
@@ -2177,10 +2179,12 @@ function syncStorSpineOptions() {
   const spSel = document.getElementById('stor-spine');
   const prev = spSel.value;
   spSel.innerHTML = '<option value="none">None (single-tier)</option>';
-  FE_SPINE_PLATFORMS.filter(p => p.speed === ulSpeed).forEach(p => {
-    const idx = FE_SPINE_PLATFORMS.indexOf(p);
-    spSel.innerHTML += '<option value="' + idx + '">' + esc(p.desc) + '</option>';
-  });
+  if (leaf && leaf.uplinkPorts > 0) {
+    FE_SPINE_PLATFORMS.filter(p => p.speed === ulSpeed).forEach(p => {
+      const idx = FE_SPINE_PLATFORMS.indexOf(p);
+      spSel.innerHTML += '<option value="' + idx + '">' + esc(p.desc) + '</option>';
+    });
+  }
   if (spSel.querySelector('option[value="' + prev + '"]')) spSel.value = prev;
   else if (leaf && leaf.uplinkPorts > 0) spSel.selectedIndex = 1;
   else spSel.value = 'none';
@@ -3261,6 +3265,11 @@ function calculateFE(hosts) {
   const targetLeafCount = feTargetNodes > hosts ? Math.ceil(targetLinksTotal / feEffDownlinks) : feLeafCount;
 
   if (feLeafCount > 1 && feSpineVal === 'none') {
+    if (feLeaf.uplinkPorts === 0) {
+      return { error: 'Frontend network requires ' + fmtN(feLeafCount)
+        + ' leaves for ' + fmtN(hosts) + ' nodes, but ' + feLeaf.name + ' is a single-tier platform with no uplink ports (max '
+        + fmtN(feEffDownlinks) + ' links). Choose a leaf platform with dedicated uplinks to enable a spine layer, or reduce the node count.' };
+    }
     return { error: 'Frontend network requires ' + fmtN(feLeafCount)
       + ' leaves but no spine is selected. Multiple disconnected leaves cannot form a functional network. Select a spine platform or choose a larger leaf.' };
   }
@@ -3286,6 +3295,11 @@ function calculateFE(hosts) {
 
   const feTotalSwitches = feLeafCount + feSpineCount;
 
+  const downlinkBW = linksPerLeaf * feNicSpeed;
+  const uplinksPerLeaf = feSpineCount > 0 ? Math.min(Math.ceil(downlinkBW / (feLeaf.uplinkSpeed * feOversub)), feLeaf.uplinkPorts) : 0;
+  const feSpineLinks = feSpineCount > 0 ? feLeafCount * uplinksPerLeaf : 0;
+  const portsPerSpine = feSpineCount > 0 ? Math.ceil(feSpineLinks / feSpineCount) : 0;
+
   const leafDlOptics = Math.ceil(feLinksTotal / feBreakout);
   const hostOptics = feLinksTotal;
   const dlOptics = leafDlOptics + hostOptics;
@@ -3303,11 +3317,6 @@ function calculateFE(hosts) {
   const feSwitchMaxW = feLeafPowerMax + feSpinePowerMax;
   const feSwitch80W = Math.round(feSwitchMaxW * 0.8);
   const feOpticW = dlOpticW + ulOpticW;
-
-  const downlinkBW = linksPerLeaf * feNicSpeed;
-  const uplinksPerLeaf = feSpineCount > 0 ? Math.min(Math.ceil(downlinkBW / (feLeaf.uplinkSpeed * feOversub)), feLeaf.uplinkPorts) : 0;
-  const feSpineLinks = feSpineCount > 0 ? feLeafCount * uplinksPerLeaf : 0;
-  const portsPerSpine = feSpineCount > 0 ? Math.ceil(feSpineLinks / feSpineCount) : 0;
   let switchHtml = '';
   if (feSpineCount > 0) {
     const spineRows = [
