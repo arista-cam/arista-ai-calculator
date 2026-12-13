@@ -3105,7 +3105,8 @@ function calculateStorage(totalGPUs, feResult) {
 
   const storBreakout = storLeaf.portSpeed / storNicSpeed;
   const storEffDownlinks = storLeaf.downlinkPorts * storBreakout;
-  const storLeafCount = Math.ceil(storLinksTotal / storEffDownlinks);
+  let storLeafCount = Math.max(2, Math.ceil(storLinksTotal / storEffDownlinks));
+  if (storLeafCount % 2) storLeafCount++;
   const hostsPerLeaf = Math.ceil(storLinksTotal / storLeafCount);
 
   let storSpine = null, storSpineCount = 0, bundleSize = 0, actualOversub = '—';
@@ -3257,12 +3258,14 @@ function calculateFE(hosts) {
   const feEffDownlinks = feLeaf.downlinkPorts * feBreakout - feReservedPorts;
   const feLinksPerNode = feLinksPerServer;
   const feLinksTotal = hosts * feLinksPerServer;
-  const feLeafCount = Math.ceil(feLinksTotal / feEffDownlinks);
+  let feLeafCount = Math.max(2, Math.ceil(feLinksTotal / feEffDownlinks));
+  if (feLeafCount % 2) feLeafCount++;
   const linksPerLeaf = Math.ceil(feLinksTotal / feLeafCount);
 
   const feTargetNodes = getFETargetNodes();
   const targetLinksTotal = feTargetNodes > hosts ? feTargetNodes * feLinksPerServer : feLinksTotal;
-  const targetLeafCount = feTargetNodes > hosts ? Math.ceil(targetLinksTotal / feEffDownlinks) : feLeafCount;
+  let targetLeafCount = feTargetNodes > hosts ? Math.max(2, Math.ceil(targetLinksTotal / feEffDownlinks)) : feLeafCount;
+  if (targetLeafCount % 2) targetLeafCount++;
 
   if (feLeafCount > 1 && feSpineVal === 'none') {
     if (feLeaf.uplinkPorts === 0) {
