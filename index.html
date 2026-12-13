@@ -860,6 +860,26 @@
             <div class="auto-config-title">Auto-configured settings</div>
             <div id="gpu-auto-details"></div>
           </div>
+          <div id="gpu-custom-fields" style="display:none">
+            <div class="field">
+              <label>GPU NIC link speed</label>
+              <select id="custom-host-speed" onchange="document.getElementById('host-speed').value=this.value; syncBreakout(); filterPlatformDropdowns(); autoSelectPlatforms()">
+                <option value="100">100G</option>
+                <option value="200">200G</option>
+                <option value="400" selected>400G</option>
+                <option value="800">800G</option>
+                <option value="1600">1.6T</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Physical NICs per GPU</label>
+              <input type="number" id="custom-links-per-gpu" min="1" max="8" value="1" oninput="document.getElementById('links-per-gpu').value=this.value; syncBreakout(); autoSelectPlatforms()">
+            </div>
+            <div class="field">
+              <label>GPUs per node</label>
+              <input type="number" id="custom-gpus-per-node" min="1" value="8" oninput="document.getElementById('gpus-per-node').value=this.value; syncFromNodes()">
+            </div>
+          </div>
           <button type="button" class="section-next-btn" onclick="nextSection('section-gpu')">Next</button>
         </div>
       </div>
@@ -1874,6 +1894,17 @@ function populateNicDropdown(vendorFilter) {
   if ([...nicSelect.options].some(o => o.value === prev)) nicSelect.value = prev;
 }
 
+function showCustomGpuFields(show) {
+  const el = document.getElementById('gpu-custom-fields');
+  if (!el) return;
+  el.style.display = (show && currentMode === 'simple') ? '' : 'none';
+  if (show) {
+    document.getElementById('custom-host-speed').value = document.getElementById('host-speed').value;
+    document.getElementById('custom-links-per-gpu').value = document.getElementById('links-per-gpu').value;
+    document.getElementById('custom-gpus-per-node').value = document.getElementById('gpus-per-node').value;
+  }
+}
+
 function onGpuChange() {
   const sizeSource = clusterSizeSource;
   const gpu = GPU_MODELS.find(g => g.id === document.getElementById('gpu-model').value);
@@ -1882,9 +1913,11 @@ function onGpuChange() {
     document.getElementById('links-per-gpu').disabled = false;
     populateNicDropdown();
     document.getElementById('nic-model').value = 'custom';
+    showCustomGpuFields(true);
     updateAutoSummary(null);
     return;
   }
+  showCustomGpuFields(false);
   document.getElementById('gpus-per-node').value = gpu.gpusPerNode;
   document.getElementById('gpus-per-node').disabled = true;
   document.getElementById('links-per-gpu').value = gpu.defaultLinks || 1;
@@ -1918,8 +1951,12 @@ function onGpuChange() {
 
 function onNicChange() {
   const nic = NIC_MODELS.find(n => n.id === document.getElementById('nic-model').value);
-  if (!nic || !nic.speed) return;
+  if (!nic || !nic.speed) {
+    showCustomGpuFields(true);
+    return;
+  }
   document.getElementById('host-speed').value = String(nic.speed);
+  document.getElementById('custom-host-speed').value = String(nic.speed);
   syncBreakout();
   autoSelectPlatforms();
 }
@@ -1948,6 +1985,7 @@ function setMode(mode) {
   const switchAdv = document.getElementById('switch-advanced-fields');
   if (switchAdv) switchAdv.style.display = mode === 'simple' ? 'none' : '';
   const gpu = GPU_MODELS.find(g => g.id === document.getElementById('gpu-model').value);
+  showCustomGpuFields(!gpu || gpu.id === 'custom');
   updateAutoSummary(gpu && gpu.id !== 'custom' ? gpu : null);
   updateSectionSummaries();
   clearResults();
@@ -2174,6 +2212,7 @@ function resetInputs() {
   document.getElementById('gpu-model').value = 'custom';
   document.getElementById('gpus-per-node').disabled = false;
   document.getElementById('links-per-gpu').disabled = false;
+  showCustomGpuFields(true);
   setScaleOut(false);
   setWorkload('training');
   setFillMode('average');
