@@ -802,7 +802,7 @@
     padding: 12px 12px 4px; margin-top: 4px;
   }
 </style>
-<script src="https://unpkg.com/d3@7.9.0/dist/d3.min.js"></script>
+<script src="https://unpkg.com/cytoscape@3.30.4/dist/cytoscape.min.js"></script>
 </head>
 <body>
 
@@ -1295,7 +1295,7 @@
         <button class="topo-btn" onclick="this.nextElementSibling.classList.toggle('open')" title="Export">Export &#9662;</button>
         <span class="topo-export-menu">
           <button onclick="exportTopoPNG();this.parentElement.classList.remove('open')">Export PNG</button>
-          <button onclick="exportTopoSVG();this.parentElement.classList.remove('open')">Export SVG</button>
+          <button onclick="exportTopoSVG();this.parentElement.classList.remove('open')">Export PNG (Hi-Res)</button>
         </span>
       </span>
       <button class="topo-btn" onclick="closeTopoModal()" title="Close">&#x2715;</button>
@@ -1314,6 +1314,14 @@
       <button style="background:none;border:none;cursor:pointer;color:var(--text3);padding:4px" onclick="document.getElementById('changelog-modal').classList.remove('open')"><svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" fill="none" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
     <div class="changelog-body">
+      <h3>v1.9.5 — December 2025</h3>
+      <ul>
+        <li><strong>Cytoscape.js topology viewer</strong> — replaced D3.js topology renderer with Cytoscape.js for improved stability and interaction handling; same layout, zoom/pan, hover highlighting, flow tracing, and NIC expansion</li>
+        <li><strong>Custom GPU/NIC fields in simple mode</strong> — selecting Custom GPU now shows host speed, NICs per GPU, and GPUs per node directly in the GPU/NIC section instead of requiring advanced mode</li>
+        <li><strong>FE leaf MLAG pairs</strong> — frontend and dedicated storage leaf counts now enforce a minimum of 2 and round up to even numbers for MLAG-pair redundancy</li>
+        <li><strong>FE single-tier platform guard</strong> — leaf platforms with no uplink ports (single-tier only) no longer show spine options; clear error when node count exceeds single-tier capacity</li>
+        <li><strong>FE 25G calculation fix</strong> — fixed a variable ordering bug that silently crashed the frontend network calculation whenever spines were present (affected all 10G/25G configs)</li>
+      </ul>
       <h3>v1.9.4 — November 2025</h3>
       <ul>
         <li><strong>200G frontend &amp; storage</strong> — NIC speed dropdowns now include 200G; 7060X6 platforms serve 200G NICs via 4:1 breakout from 800G ports</li>
@@ -1678,7 +1686,7 @@ function toggleTheme() {
 
   root.setAttribute('data-theme', next);
   localStorage.setItem('theme', next);
-  if (d3Svg) renderTopology();
+  if (cyInstance) renderTopology();
 }
 
 (function() {
@@ -2651,7 +2659,7 @@ function updateTierHint() {
   autoSelectPlatforms();
 }
 
-const APP_VERSION = '1.9.3';
+const APP_VERSION = '1.9.5';
 
 window.addEventListener('DOMContentLoaded', () => {
   populateDropdowns();
@@ -5287,14 +5295,10 @@ function calculate() {
 
 let lastTopoConfig = null;
 let currentTopoType = 'fat-tree';
-let d3Svg = null;
-let d3Zoom = null;
+let cyInstance = null;
 let expandedHostId = null;
-let nicOverlayGroup = null;
 let flowSourceId = null;
 let flowTargetId = null;
-let flowOverlayGroup = null;
-let flowInfoGroup = null;
 let flowAnimTimer = null;
 
 const RAIL_COLORS = [
@@ -5340,7 +5344,7 @@ function openTopoModal() {
   document.getElementById('topo-title').textContent = topoTitle();
   overlay.classList.add('active');
   document.body.style.overflow = 'hidden';
-  setTimeout(() => { renderTopology(); setTimeout(() => renderTopology(), 300); }, 50);
+  setTimeout(() => { renderTopology(); }, 50);
   document.addEventListener('keydown', topoEscHandler);
 }
 
@@ -5349,13 +5353,16 @@ function closeTopoModal() {
   document.body.style.overflow = '';
   document.getElementById('cy-tooltip').style.display = 'none';
   document.removeEventListener('keydown', topoEscHandler);
-  d3Svg = null;
-  d3Zoom = null;
+  if (cyInstance) { cyInstance.destroy(); cyInstance = null; }
 }
 
 function topoEscHandler(e) { if (e.key === 'Escape') closeTopoModal(); }
 document.addEventListener('keydown', function(e) { if (e.key === 'Escape' && document.getElementById('advanced-warn-modal').classList.contains('open')) cancelAdvancedWarn(); });
 
+/* ═══════════════════════════════════════════════════════════════════
+ *  buildMRCTopoData — multi-plane topology data builder
+ *  Produces {nodes, edges, isMRC, planeCount}
+ * ═══════════════════════════════════════════════════════════════════ */
 function buildMRCTopoData() {
   const c = lastTopoConfig;
   const nodes = [], edges = [];
@@ -5394,7 +5401,6 @@ function buildMRCTopoData() {
   }
   const totalPlanesWidth = (planeCount - 1) * (planeWidth + PLANE_GAP) + planeWidth;
 
-  // Track which real indices exist per tier per plane for edge building
   const realIndices = {};
 
   for (let p = 0; p < planeCount; p++) {
@@ -5451,7 +5457,6 @@ function buildMRCTopoData() {
       }
     }
 
-    // Intra-plane edges: only connect actually displayed nodes
     for (const link of c.links) {
       if (link.to === 'host') continue;
       const fromKey = p + '-' + link.from;
@@ -5526,7 +5531,6 @@ function buildMRCTopoData() {
     }
   }
 
-  // Host row spans all planes
   const hostRank = c.tiers.length;
   const totalHosts = c.hosts.totalHosts || (isLTR && c.hosts.totalLinks
     ? Math.ceil(c.hosts.totalLinks / linksPerNodePerPlane)
@@ -5551,7 +5555,6 @@ function buildMRCTopoData() {
     nodes.push({ id: 'host-' + (totalHosts - 1), label: 'Node ' + totalHosts, tier: 'host', rank: hostRank, plane: -1, pos: { x: hostSx + 4 * GAP_X, y: hostRank * GAP_Y } });
   }
 
-  // Frontend network tiers (below hosts, single-plane, centered across full width)
   const feRealIdx = {};
   if (c.feConfig) {
     const fe = c.feConfig;
@@ -5559,7 +5562,9 @@ function buildMRCTopoData() {
       const feRank = hostRank + 1 + ti;
       const count = tier.perPlane;
       const dCount = count <= MAX_SHOW ? count : 5;
-      const feRowW = (dCount - 1) * GAP_X;
+      const sampleLabel = tier.label + ' ' + count;
+      const feGapX = Math.max(GAP_X, sampleLabel.length * 9 + 44);
+      const feRowW = (dCount - 1) * feGapX;
       const feSx = (totalPlanesWidth - feRowW) / 2;
       feRealIdx[tier.id] = [];
 
@@ -5570,7 +5575,7 @@ function buildMRCTopoData() {
             id: tier.id + '-' + i, label: tier.label + ' ' + (i + 1),
             tier: tier.id, platform: tier.label, radix: tier.radix,
             rank: feRank, plane: -1,
-            pos: { x: feSx + i * GAP_X, y: feRank * GAP_Y }
+            pos: { x: feSx + i * feGapX, y: feRank * GAP_Y }
           });
         }
       } else {
@@ -5581,26 +5586,25 @@ function buildMRCTopoData() {
             id: tier.id + '-' + i, label: tier.label + ' ' + (i + 1),
             tier: tier.id, platform: tier.label, radix: tier.radix,
             rank: feRank, plane: -1,
-            pos: { x: feSx + i * GAP_X, y: feRank * GAP_Y }
+            pos: { x: feSx + i * feGapX, y: feRank * GAP_Y }
           });
         }
         nodes.push({
           id: tier.id + '-ellipsis', label: '…+' + (count - showFirst - 1),
           tier: 'ellipsis', rank: feRank, plane: -1,
-          pos: { x: feSx + showFirst * GAP_X, y: feRank * GAP_Y }
+          pos: { x: feSx + showFirst * feGapX, y: feRank * GAP_Y }
         });
         feRealIdx[tier.id].push(count - 1);
         nodes.push({
           id: tier.id + '-' + (count - 1), label: tier.label + ' ' + count,
           tier: tier.id, platform: tier.label, radix: tier.radix,
           rank: feRank, plane: -1,
-          pos: { x: feSx + (showFirst + 1) * GAP_X, y: feRank * GAP_Y }
+          pos: { x: feSx + (showFirst + 1) * feGapX, y: feRank * GAP_Y }
         });
       }
     });
   }
 
-  // Compute real connection counts per node
   const realConns = {};
   for (const link of c.links) {
     if (link.to === 'host') {
@@ -5654,7 +5658,6 @@ function buildMRCTopoData() {
       }
     }
   }
-  // FE realConns (MRC)
   if (c.feConfig) {
     const fe = c.feConfig;
     const feHostLink = fe.links.find(l => l.from === 'host');
@@ -5688,7 +5691,6 @@ function buildMRCTopoData() {
     }
   });
 
-  // Cross-plane host edges: each host connects to leaf(s) in each plane
   const hostLink = c.links.find(l => l.to === 'host');
   const hostNodes = nodes.filter(n => n.tier === 'host');
   const isMrcRail = currentTopoType === 'rail';
@@ -5736,7 +5738,6 @@ function buildMRCTopoData() {
     }
   }
 
-  // Frontend network edges (single-plane, below hosts)
   if (c.feConfig) {
     const fe = c.feConfig;
     const feLeafTier = fe.tiers[0];
@@ -5778,13 +5779,10 @@ function buildMRCTopoData() {
     }
   }
 
-  // Storage network tiers and edges
   const storRealIdx = {};
   if (c.storConfig) {
     const stor = c.storConfig;
     const lastRank = Math.max(...nodes.map(n => typeof n.rank === 'number' ? n.rank : 0));
-
-    // Storage host nodes
     const storCount = stor.hosts.storageNodes;
     const storRank = lastRank + 1;
     const storDCount = storCount <= MAX_SHOW ? storCount : 5;
@@ -5802,32 +5800,32 @@ function buildMRCTopoData() {
       nodes.push({ id: 'storage-' + (storCount - 1), label: 'Storage ' + storCount, tier: 'storage', rank: storRank, plane: -1, pos: { x: storSx + 4 * GAP_X, y: storRank * GAP_Y } });
     }
 
-    // Dedicated storage tiers
     stor.tiers.forEach((tier, ti) => {
       const tRank = storRank + 1 + ti;
       const count = tier.perPlane;
       const dCount = count <= MAX_SHOW ? count : 5;
-      const rW = (dCount - 1) * GAP_X;
+      const storLabel = tier.label + ' ' + count;
+      const storGapX = Math.max(GAP_X, storLabel.length * 9 + 44);
+      const rW = (dCount - 1) * storGapX;
       const sx = (totalPlanesWidth - rW) / 2;
       storRealIdx[tier.id] = [];
       if (count <= MAX_SHOW) {
         for (let i = 0; i < count; i++) {
           storRealIdx[tier.id].push(i);
-          nodes.push({ id: tier.id + '-' + i, label: tier.label + ' ' + (i + 1), tier: tier.id, platform: tier.label, radix: tier.radix, rank: tRank, plane: -1, pos: { x: sx + i * GAP_X, y: tRank * GAP_Y } });
+          nodes.push({ id: tier.id + '-' + i, label: tier.label + ' ' + (i + 1), tier: tier.id, platform: tier.label, radix: tier.radix, rank: tRank, plane: -1, pos: { x: sx + i * storGapX, y: tRank * GAP_Y } });
         }
       } else {
         const sf = dCount - 2;
         for (let i = 0; i < sf; i++) {
           storRealIdx[tier.id].push(i);
-          nodes.push({ id: tier.id + '-' + i, label: tier.label + ' ' + (i + 1), tier: tier.id, platform: tier.label, radix: tier.radix, rank: tRank, plane: -1, pos: { x: sx + i * GAP_X, y: tRank * GAP_Y } });
+          nodes.push({ id: tier.id + '-' + i, label: tier.label + ' ' + (i + 1), tier: tier.id, platform: tier.label, radix: tier.radix, rank: tRank, plane: -1, pos: { x: sx + i * storGapX, y: tRank * GAP_Y } });
         }
-        nodes.push({ id: tier.id + '-ellipsis', label: '…+' + (count - sf - 1), tier: 'ellipsis', rank: tRank, plane: -1, pos: { x: sx + sf * GAP_X, y: tRank * GAP_Y } });
+        nodes.push({ id: tier.id + '-ellipsis', label: '…+' + (count - sf - 1), tier: 'ellipsis', rank: tRank, plane: -1, pos: { x: sx + sf * storGapX, y: tRank * GAP_Y } });
         storRealIdx[tier.id].push(count - 1);
-        nodes.push({ id: tier.id + '-' + (count - 1), label: tier.label + ' ' + count, tier: tier.id, platform: tier.label, radix: tier.radix, rank: tRank, plane: -1, pos: { x: sx + (sf + 1) * GAP_X, y: tRank * GAP_Y } });
+        nodes.push({ id: tier.id + '-' + (count - 1), label: tier.label + ' ' + count, tier: tier.id, platform: tier.label, radix: tier.radix, rank: tRank, plane: -1, pos: { x: sx + (sf + 1) * storGapX, y: tRank * GAP_Y } });
       }
     });
 
-    // Storage edges
     const storLink = stor.links.find(l => l.from === 'storage');
     if (storLink) {
       const storNodes = nodes.filter(n => n.tier === 'storage');
@@ -5869,6 +5867,9 @@ function buildMRCTopoData() {
   return { nodes, edges, isMRC: true, planeCount };
 }
 
+/* ═══════════════════════════════════════════════════════════════════
+ *  buildTopoData — single-plane topology data builder
+ * ═══════════════════════════════════════════════════════════════════ */
 function buildTopoData() {
   if (lastTopoConfig.planes > 1) return buildMRCTopoData();
 
@@ -5942,7 +5943,6 @@ function buildTopoData() {
     nodes.push({ id: 'host-' + (spTotalHosts - 1), label: 'Node ' + spTotalHosts, tier: 'host', rank: hostRank, hostIndex: spTotalHosts - 1 });
   }
 
-  // Frontend network tiers (below hosts)
   const feRealIdx = {};
   if (c.feConfig) {
     const fe = c.feConfig;
@@ -5988,16 +5988,20 @@ function buildTopoData() {
     byRank[n.rank].push(n);
   });
   const ranks = Object.keys(byRank).sort((a, b) => a - b);
-  const maxInRow = Math.max(...ranks.map(r => byRank[r].length));
-  const GAP_X = 140, GAP_Y = 160;
-  const totalWidth = (maxInRow - 1) * GAP_X;
+  const GAP_Y = 160;
+  function rowGapX(row) {
+    const maxLabel = Math.max(...row.map(n => n.label.length));
+    return Math.max(140, maxLabel * 9 + 44);
+  }
+  const totalWidth = Math.max(...ranks.map(r => (byRank[r].length - 1) * rowGapX(byRank[r])));
 
   for (const rank of ranks) {
     const row = byRank[rank];
-    const rowWidth = (row.length - 1) * GAP_X;
+    const gx = rowGapX(row);
+    const rowWidth = (row.length - 1) * gx;
     const startX = (totalWidth - rowWidth) / 2;
     row.forEach((n, i) => {
-      n.pos = { x: startX + i * GAP_X, y: parseInt(rank) * GAP_Y };
+      n.pos = { x: startX + i * gx, y: parseInt(rank) * GAP_Y };
     });
   }
 
@@ -6043,7 +6047,6 @@ function buildTopoData() {
       }
     }
   }
-  // FE realConns
   if (c.feConfig) {
     const fe = c.feConfig;
     const feHostLink = fe.links.find(l => l.from === 'host');
@@ -6105,7 +6108,6 @@ function buildTopoData() {
         }
       } else {
         const leafIdxs = tierRealIdx[link.from] || [];
-        const hostNodes = nodes.filter(n => n.tier === 'host' || (n.tier === 'ellipsis' && n.id.startsWith('host')));
         const realHosts = nodes.filter(n => n.tier === 'host');
         for (let hi = 0; hi < realHosts.length; hi++) {
           const hostIndex = realHosts[hi].hostIndex ?? hi;
@@ -6123,12 +6125,10 @@ function buildTopoData() {
       continue;
     }
 
-    // Inter-tier edges: only connect actually displayed nodes
     const fromIdxs = tierRealIdx[link.from] || [];
     const toIdxs = tierRealIdx[link.to] || [];
     const bStr = Number.isInteger(link.bundle) ? String(link.bundle) : link.bundle.toFixed(1);
 
-    // Pod-aware edges for 3-tier aggLeaf↔edgeLeaf
     if (c.pods && ((link.from === 'aggLeaf' && link.to === 'edgeLeaf') || (link.from === 'edgeLeaf' && link.to === 'aggLeaf'))) {
       const aggIdxs = tierRealIdx['aggLeaf'] || [];
       const edgeIdxs = tierRealIdx['edgeLeaf'] || [];
@@ -6201,7 +6201,6 @@ function buildTopoData() {
     }
   }
 
-  // Frontend network edges
   if (c.feConfig) {
     const fe = c.feConfig;
     const feLeafTier = fe.tiers[0];
@@ -6250,7 +6249,6 @@ function buildTopoData() {
     }
   }
 
-  // Storage network tiers and edges
   const storRealIdx = {};
   if (c.storConfig) {
     const stor = c.storConfig;
@@ -6288,34 +6286,33 @@ function buildTopoData() {
         nodes.push({ id: tier.id + '-' + (count - 1), label: tier.label + ' ' + count, tier: tier.id, platform: tier.label, radix: tier.radix, rank: tRank, plane: -1 });
       }
     });
-  }
 
-  // Re-layout positions after adding storage nodes
-  const byRank2 = {};
-  nodes.forEach(n => {
-    if (!byRank2[n.rank]) byRank2[n.rank] = [];
-    byRank2[n.rank].push(n);
-  });
-  const ranks2 = Object.keys(byRank2).sort((a, b) => a - b);
-  const maxInRow2 = Math.max(...ranks2.map(r => byRank2[r].length));
-  const totalWidth2 = (maxInRow2 - 1) * GAP_X;
-  for (const rank of ranks2) {
-    const row = byRank2[rank];
-    if (row.every(n => n.pos)) continue;
-    const rowWidth = (row.length - 1) * GAP_X;
-    const startX = (totalWidth2 - rowWidth) / 2;
-    row.forEach((n, i) => {
-      if (!n.pos) n.pos = { x: startX + i * GAP_X, y: parseInt(rank) * GAP_Y };
+    const byRank2 = {};
+    nodes.forEach(n => {
+      if (!byRank2[n.rank]) byRank2[n.rank] = [];
+      byRank2[n.rank].push(n);
     });
-  }
+    const ranks2 = Object.keys(byRank2).sort((a, b) => a - b);
+    const totalWidth2 = Math.max(...ranks2.map(r => {
+      const rr = byRank2[r];
+      return (rr.length - 1) * rowGapX(rr);
+    }));
+    for (const rank of ranks2) {
+      const row = byRank2[rank];
+      if (row.every(n => n.pos)) continue;
+      const gx2 = rowGapX(row);
+      const rowWidth = (row.length - 1) * gx2;
+      const startX = (totalWidth2 - rowWidth) / 2;
+      row.forEach((n, i) => {
+        if (!n.pos) n.pos = { x: startX + i * gx2, y: parseInt(rank) * GAP_Y };
+      });
+    }
 
-  // Storage edges
-  if (c.storConfig) {
-    const stor = c.storConfig;
-    const storLink = stor.links.find(l => l.from === 'storage');
+    const stor2 = c.storConfig;
+    const storLink = stor2.links.find(l => l.from === 'storage');
     if (storLink) {
       const storNodes = nodes.filter(n => n.tier === 'storage');
-      if (stor.isShared) {
+      if (stor2.isShared) {
         const feLeafNodes = nodes.filter(n => n.tier === 'feLeaf');
         if (feLeafNodes.length > 0) {
           for (const sn of storNodes) {
@@ -6323,9 +6320,9 @@ function buildTopoData() {
           }
         }
       } else {
-        const storLeafIdxs = storRealIdx[stor.tiers[0]?.id] || [];
+        const storLeafIdxs = storRealIdx[stor2.tiers[0]?.id] || [];
         if (storLeafIdxs.length > 0) {
-          const storLeafTier = stor.tiers[0];
+          const storLeafTier = stor2.tiers[0];
           const nodesPerLeaf = Math.max(1, Math.floor(storLeafTier.radix / storLink.bundle));
           for (let si = 0; si < storNodes.length; si++) {
             const hn = storNodes[si];
@@ -6337,14 +6334,14 @@ function buildTopoData() {
             edges.push({ source: hn.id, target: storLeafTier.id + '-' + leafIdx, label: storLink.bundle + '×' + storLink.speed + 'G', weight: 1.5, bundle: storLink.bundle, speed: storLink.speed, stor: true });
           }
         }
-        if (stor.tiers.length > 1) {
-          const sLeafIdxs = storRealIdx[stor.tiers[0].id] || [];
-          const sSpineIdxs = storRealIdx[stor.tiers[1].id] || [];
-          const spLink = stor.links.find(l => l.from === 'storLeaf');
+        if (stor2.tiers.length > 1) {
+          const sLeafIdxs = storRealIdx[stor2.tiers[0].id] || [];
+          const sSpineIdxs = storRealIdx[stor2.tiers[1].id] || [];
+          const spLink = stor2.links.find(l => l.from === 'storLeaf');
           if (spLink && sLeafIdxs.length > 0 && sSpineIdxs.length > 0) {
             for (const li of sLeafIdxs) {
               for (const si of sSpineIdxs) {
-                edges.push({ source: stor.tiers[0].id + '-' + li, target: stor.tiers[1].id + '-' + si, label: spLink.bundle + '×' + spLink.speed + 'G', weight: 1.5, bundle: spLink.bundle, speed: spLink.speed, stor: true });
+                edges.push({ source: stor2.tiers[0].id + '-' + li, target: stor2.tiers[1].id + '-' + si, label: spLink.bundle + '×' + spLink.speed + 'G', weight: 1.5, bundle: spLink.bundle, speed: spLink.speed, stor: true });
               }
             }
           }
@@ -6356,33 +6353,26 @@ function buildTopoData() {
   return { nodes, edges };
 }
 
+/* ═══════════════════════════════════════════════════════════════════
+ *  renderTopology — Cytoscape.js renderer
+ * ═══════════════════════════════════════════════════════════════════ */
 function renderTopology() {
   const container = document.getElementById('cy-container');
-  container.innerHTML = '';
   expandedHostId = null;
-  nicOverlayGroup = null;
   flowSourceId = null;
   flowTargetId = null;
-  if (flowOverlayGroup) { flowOverlayGroup.remove(); flowOverlayGroup = null; }
-  if (flowInfoGroup) { flowInfoGroup.remove(); flowInfoGroup = null; }
-  if (flowAnimTimer) { flowAnimTimer.stop(); flowAnimTimer = null; }
+  if (flowAnimTimer) { clearInterval(flowAnimTimer); flowAnimTimer = null; }
+  if (cyInstance) { cyInstance.destroy(); cyInstance = null; }
 
   const data = buildTopoData();
-  const posLookup = {};
-  data.nodes.forEach(n => { posLookup[n.id] = n.pos; });
-
-  const s = getComputedStyle(document.documentElement);
-  const v = n => s.getPropertyValue(n).trim();
   const c = lastTopoConfig;
   const isRail = currentTopoType === 'rail' && c.tier >= 2;
   const isMRC = !!data.isMRC;
   const topologyRailCount = c.railCount || c.hosts.gpusPerNode || 1;
-  const isDark = parseInt(v('--bg').replace('#', '').slice(0, 2), 16) < 80;
 
-  // Build tier and plane lookup
-  const tierById = {};
-  const planeById = {};
-  data.nodes.forEach(n => { tierById[n.id] = n.tier; planeById[n.id] = n.plane; });
+  const s = getComputedStyle(document.documentElement);
+  const v = n => s.getPropertyValue(n).trim();
+  const isDark = parseInt(v('--bg').replace('#', '').slice(0, 2), 16) < 80;
 
   function hexToRgb(hex) {
     const n = parseInt(hex.replace('#', ''), 16);
@@ -6400,8 +6390,8 @@ function renderTopology() {
     return rgbToHex(r * (1 - amount), g * (1 - amount), b * (1 - amount));
   }
 
-  function colorForLeaf(leafId) {
-    const idx = parseInt(leafId.split('-').pop());
+  function colorForLeaf(nodeId) {
+    const idx = parseInt(nodeId.split('-').pop());
     if (!isNaN(idx)) return RAIL_COLORS[(idx % topologyRailCount) % RAIL_COLORS.length];
     return v('--accent');
   }
@@ -6419,6 +6409,7 @@ function renderTopology() {
     const base = nodeColor(d);
     if (base) return isDark ? shadeColor(base, 0.65) : tintColor(base, 0.82);
     if (d.tier === 'host') return v('--bg2');
+    if (d.tier === 'storage') return v('--bg2');
     if (d.tier === 'ellipsis') return v('--bg3');
     return v('--bg2');
   }
@@ -6428,7 +6419,7 @@ function renderTopology() {
     if (base) return isDark ? tintColor(base, 0.15) : shadeColor(base, 0.1);
     if (d.tier === 'host') return v('--border');
     if (d.tier === 'ellipsis') return v('--border2');
-    return 'none';
+    return v('--border');
   }
 
   function nodeTextColor(d) {
@@ -6439,721 +6430,186 @@ function renderTopology() {
     return v('--text');
   }
 
-  function edgeStroke(d) {
-    if (isRail && typeof d.railIdx === 'number') return RAIL_COLORS[d.railIdx % RAIL_COLORS.length];
-    if (isMRC && d.plane >= 0) return RAIL_COLORS[d.plane % RAIL_COLORS.length];
-    const src = d.source, tgt = d.target;
-    if (tierById[src] === 'leaf' || tierById[src] === 'edgeLeaf') return colorForLeaf(src);
-    if (tierById[tgt] === 'leaf' || tierById[tgt] === 'edgeLeaf') return colorForLeaf(tgt);
+  function edgeColor(e) {
+    if (e.stor) return '#e8a020';
+    if (e.fe) return v('--accent');
+    if (isRail && typeof e.railIdx === 'number') return RAIL_COLORS[e.railIdx % RAIL_COLORS.length];
+    if (isMRC && e.plane >= 0) return RAIL_COLORS[e.plane % RAIL_COLORS.length];
+    const srcNode = data.nodes.find(n => n.id === e.source);
+    const tgtNode = data.nodes.find(n => n.id === e.target);
+    if (srcNode && (srcNode.tier === 'leaf' || srcNode.tier === 'edgeLeaf')) return colorForLeaf(srcNode.id);
+    if (tgtNode && (tgtNode.tier === 'leaf' || tgtNode.tier === 'edgeLeaf')) return colorForLeaf(tgtNode.id);
     return v('--text3');
   }
 
-  // Build adjacency map for hover highlight
-  const adj = {};
-  data.nodes.forEach(n => { adj[n.id] = new Set(); });
-  data.edges.forEach(e => {
-    if (adj[e.source]) adj[e.source].add(e.target);
-    if (adj[e.target]) adj[e.target].add(e.source);
+  const cyNodes = data.nodes.map(n => ({
+    data: {
+      id: n.id,
+      label: n.label,
+      tier: n.tier,
+      platform: n.platform || '',
+      radix: n.radix || 0,
+      plane: n.plane ?? -1,
+      realConns: n.realConns || 0,
+      fillColor: nodeFillColor(n),
+      strokeColor: nodeStrokeColor(n),
+      textColor: nodeTextColor(n),
+      nodeShape: (n.tier === 'host' || n.tier === 'storage') ? 'round-rectangle' : (n.tier === 'ellipsis' ? 'round-rectangle' : 'round-rectangle'),
+      borderStyle: n.tier === 'ellipsis' ? 'dashed' : 'solid',
+      fontSize: (n.tier === 'host' || n.tier === 'ellipsis' || n.tier === 'storage') ? 10 : 12,
+      nodeWidth: n.tier === 'ellipsis' ? Math.max(70, n.label.length * 8 + 28) : Math.max(70, n.label.length * 9 + 32),
+      nodeHeight: (n.tier === 'host' || n.tier === 'ellipsis' || n.tier === 'storage') ? 28 : 34,
+    },
+    position: { x: n.pos.x, y: n.pos.y },
+    classes: n.tier
+  }));
+
+  const cyEdges = data.edges.map((e, i) => ({
+    data: {
+      id: 'e' + i,
+      source: e.source,
+      target: e.target,
+      label: e.label || '',
+      weight: e.weight || 1,
+      bundle: e.bundle || 1,
+      speed: e.speed || 400,
+      edgeColor: edgeColor(e),
+      fe: !!e.fe,
+      stor: !!e.stor,
+      railIdx: e.railIdx ?? -1,
+      plane: e.plane ?? -1,
+    }
+  }));
+
+  cyInstance = cytoscape({
+    container: container,
+    elements: { nodes: cyNodes, edges: cyEdges },
+    layout: { name: 'preset' },
+    style: [
+      {
+        selector: 'node',
+        style: {
+          'label': 'data(label)',
+          'width': 'data(nodeWidth)',
+          'height': 'data(nodeHeight)',
+          'shape': 'round-rectangle',
+          'background-color': 'data(fillColor)',
+          'border-width': 2,
+          'border-color': 'data(strokeColor)',
+          'border-style': 'data(borderStyle)',
+          'color': 'data(textColor)',
+          'font-size': 'data(fontSize)',
+          'font-weight': 700,
+          'font-family': "'Inter', 'Barlow', system-ui, sans-serif",
+          'text-valign': 'center',
+          'text-halign': 'center',
+          'text-wrap': 'none',
+          'overlay-padding': 4,
+          'overlay-opacity': 0,
+          'z-index': 10,
+        }
+      },
+      {
+        selector: 'node.host, node.storage',
+        style: {
+          'shape': 'round-rectangle',
+          'corner-radius': 14,
+        }
+      },
+      {
+        selector: 'edge',
+        style: {
+          'width': 'data(weight)',
+          'line-color': 'data(edgeColor)',
+          'line-opacity': 0.5,
+          'curve-style': 'straight',
+          'overlay-padding': 2,
+          'overlay-opacity': 0,
+        }
+      },
+      {
+        selector: 'edge[?fe]',
+        style: { 'line-style': 'solid', 'line-opacity': 0.4 }
+      },
+      {
+        selector: 'edge[?stor]',
+        style: { 'line-style': 'solid', 'line-opacity': 0.4 }
+      },
+      {
+        selector: 'node.dimmed',
+        style: { 'opacity': 0.08 }
+      },
+      {
+        selector: 'edge.dimmed',
+        style: { 'opacity': 0.04 }
+      },
+      {
+        selector: 'node.highlighted',
+        style: { 'opacity': 1 }
+      },
+      {
+        selector: 'edge.highlighted',
+        style: { 'opacity': 0.8 }
+      },
+      {
+        selector: 'node.flow-node',
+        style: {
+          'border-width': 3,
+          'border-color': '#2ecc71',
+          'opacity': 1,
+        }
+      },
+      {
+        selector: 'edge.flow-edge',
+        style: {
+          'width': 4,
+          'line-opacity': 0.85,
+          'z-index': 20,
+        }
+      },
+      {
+        selector: 'node.flow-source',
+        style: {
+          'border-width': 3,
+          'border-color': '#2ecc71',
+          'border-style': 'dashed',
+        }
+      },
+      {
+        selector: 'node.nic-node',
+        style: {
+          'shape': 'ellipse',
+          'width': 20,
+          'height': 20,
+          'font-size': 8,
+          'border-width': 1.5,
+          'z-index': 20,
+        }
+      },
+      {
+        selector: 'edge.nic-edge',
+        style: {
+          'width': 1.5,
+          'line-opacity': 0.6,
+          'z-index': 15,
+        }
+      },
+    ],
+    minZoom: 0.1,
+    maxZoom: 4,
+    userPanningEnabled: true,
+    userZoomingEnabled: true,
+    boxSelectionEnabled: false,
+    autoungrabify: true,
   });
 
-  const svg = d3.select(container).append('svg')
-    .attr('width', '100%')
-    .attr('height', '100%')
-    .style('font-family', "'Inter', 'Barlow', system-ui, sans-serif");
-
-  // SVG defs: drop shadow + edge gradients
-  const defs = svg.append('defs');
-
-  const shadow = defs.append('filter')
-    .attr('id', 'node-shadow').attr('x', '-20%').attr('y', '-20%')
-    .attr('width', '140%').attr('height', '140%');
-  shadow.append('feDropShadow')
-    .attr('dx', 0).attr('dy', 2).attr('stdDeviation', 3)
-    .attr('flood-color', isDark ? 'rgba(0,0,0,0.5)' : 'rgba(0,0,0,0.12)');
-
-  // Create gradient defs for each edge
-  data.edges.forEach((e, i) => {
-    const leafColor = edgeStroke(e);
-    const srcPos = posLookup[e.source], tgtPos = posLookup[e.target];
-    const grad = defs.append('linearGradient')
-      .attr('id', 'eg-' + i)
-      .attr('gradientUnits', 'userSpaceOnUse')
-      .attr('x1', srcPos.x).attr('y1', srcPos.y)
-      .attr('x2', tgtPos.x).attr('y2', tgtPos.y);
-    let sColor, tColor;
-    if (e.stor) {
-      sColor = tColor = '#e8a020';
-    } else if (e.fe) {
-      sColor = tColor = v('--accent');
-    } else if (isRail && typeof e.railIdx === 'number') {
-      sColor = tColor = RAIL_COLORS[e.railIdx % RAIL_COLORS.length];
-    } else if (isMRC && e.plane >= 0) {
-      sColor = tColor = RAIL_COLORS[e.plane % RAIL_COLORS.length];
-    } else {
-      sColor = (tierById[e.source] === 'spine') ? v('--primary') :
-               (tierById[e.source] === 'aggLeaf') ? v('--primary-hover') :
-               (tierById[e.source] === 'leaf' || tierById[e.source] === 'edgeLeaf') ? colorForLeaf(e.source) :
-               leafColor;
-      tColor = (tierById[e.target] === 'spine') ? v('--primary') :
-               (tierById[e.target] === 'aggLeaf') ? v('--primary-hover') :
-               (tierById[e.target] === 'leaf' || tierById[e.target] === 'edgeLeaf') ? colorForLeaf(e.target) :
-               leafColor;
-    }
-    grad.append('stop').attr('offset', '0%').attr('stop-color', sColor).attr('stop-opacity', 0.6);
-    grad.append('stop').attr('offset', '100%').attr('stop-color', tColor).attr('stop-opacity', 0.6);
-  });
-
-  const g = svg.append('g').attr('class', 'topo-canvas');
-
-  const zoom = d3.zoom()
-    .scaleExtent([0.1, 4])
-    .on('zoom', (event) => g.attr('transform', event.transform));
-  svg.call(zoom);
-  svg.on('dblclick.zoom', null);
-  d3Svg = svg;
-  d3Zoom = zoom;
-
-  // MRC plane backgrounds
-  if (isMRC && data.planeCount > 1) {
-    const planeGroup = g.append('g').attr('class', 'topo-plane-bgs');
-    const planeNodes = {};
-    data.nodes.forEach(n => {
-      if (n.plane >= 0) {
-        if (!planeNodes[n.plane]) planeNodes[n.plane] = [];
-        planeNodes[n.plane].push(n);
-      }
-    });
-    for (let p = 0; p < data.planeCount; p++) {
-      const pn = planeNodes[p] || [];
-      if (!pn.length) continue;
-      const xs = pn.map(n => n.pos.x), ys = pn.map(n => n.pos.y);
-      const pad = 50;
-      const x1 = Math.min(...xs) - pad, y1 = Math.min(...ys) - pad;
-      const x2 = Math.max(...xs) + pad, y2 = Math.max(...ys) + pad;
-      const planeColor = RAIL_COLORS[p % RAIL_COLORS.length];
-      planeGroup.append('rect')
-        .attr('x', x1).attr('y', y1)
-        .attr('width', x2 - x1).attr('height', y2 - y1)
-        .attr('rx', 12)
-        .attr('fill', planeColor).attr('fill-opacity', isDark ? 0.08 : 0.06)
-        .attr('stroke', planeColor).attr('stroke-opacity', isDark ? 0.25 : 0.2)
-        .attr('stroke-width', 1.5);
-      planeGroup.append('text')
-        .attr('x', (x1 + x2) / 2).attr('y', y1 - 8)
-        .attr('text-anchor', 'middle')
-        .attr('fill', planeColor).attr('fill-opacity', 0.8)
-        .attr('font-size', 12).attr('font-weight', 700)
-        .attr('letter-spacing', '0.5px')
-        .text('PLANE ' + (p + 1));
-    }
-  }
-
-  // Draw edges with gradient stroke and draw-in animation
-  const edgeGroup = g.append('g').attr('class', 'topo-edges');
-  const edgeLines = edgeGroup.selectAll('line')
-    .data(data.edges)
-    .join('line')
-    .attr('x1', d => posLookup[d.source].x)
-    .attr('y1', d => posLookup[d.source].y)
-    .attr('x2', d => posLookup[d.source].x)
-    .attr('y2', d => posLookup[d.source].y)
-    .attr('stroke', (d, i) => 'url(#eg-' + i + ')')
-    .attr('stroke-width', d => d.weight)
-    .style('cursor', 'pointer');
-
-  // Staggered draw-in animation
-  edgeLines.transition()
-    .duration(600)
-    .delay((d, i) => 80 + i * (400 / Math.max(data.edges.length, 1)))
-    .ease(d3.easeCubicOut)
-    .attr('x2', d => posLookup[d.target].x)
-    .attr('y2', d => posLookup[d.target].y);
-
-  // Tier row labels (left margin)
-  const tierLabelGroup = g.append('g').attr('class', 'topo-tier-labels');
-  const minNodeX = Math.min(...data.nodes.map(n => n.pos.x));
-  const is3Tier = lastTopoConfig && lastTopoConfig.tier === 3;
-  const tierNames = { spine: is3Tier ? 'Super-Spines' : 'Spines', leaf: 'Leaves', edgeLeaf: 'Leaves',
-    aggLeaf: 'Spines', host: 'Hosts', feLeaf: 'FE Leaves', feSpine: 'FE Spines',
-    storage: 'Storage', storLeaf: 'Stor Leaves', storSpine: 'Stor Spines', ellipsis: null };
-  const labeledRanks = new Set();
-  for (const n of data.nodes) {
-    const name = tierNames[n.tier];
-    if (!name || labeledRanks.has(n.rank)) continue;
-    labeledRanks.add(n.rank);
-    tierLabelGroup.append('text')
-      .attr('x', minNodeX - 70).attr('y', n.pos.y)
-      .attr('text-anchor', 'end').attr('dy', '0.35em')
-      .attr('fill', v('--text3')).attr('font-size', 11)
-      .attr('font-weight', 600).attr('letter-spacing', '0.5px')
-      .text(name.toUpperCase());
-  }
-
-  // Backend/Frontend divider
-  const maxNodeX = Math.max(...data.nodes.map(n => n.pos.x));
-  if (c.feConfig) {
-    const hostY = Math.max(...data.nodes.filter(n => n.tier === 'host' || (n.tier === 'ellipsis' && n.id.startsWith('host'))).map(n => n.pos.y));
-    const feY = Math.min(...data.nodes.filter(n => n.tier === 'feLeaf' || n.tier === 'feSpine').map(n => n.pos.y));
-    const divY = (hostY + feY) / 2;
-    const divX1 = minNodeX - 80;
-    const divX2 = maxNodeX + 80;
-    const divGroup = g.append('g').attr('class', 'topo-divider');
-    divGroup.append('line')
-      .attr('x1', divX1).attr('y1', divY).attr('x2', divX2).attr('y2', divY)
-      .attr('stroke', v('--border')).attr('stroke-width', 1).attr('stroke-dasharray', '8 4');
-    divGroup.append('text')
-      .attr('x', divX1 + 4).attr('y', divY - 8)
-      .attr('fill', v('--text3')).attr('font-size', 9).attr('font-weight', 600).attr('letter-spacing', '1px')
-      .text('BACKEND');
-    divGroup.append('text')
-      .attr('x', divX1 + 4).attr('y', divY + 15)
-      .attr('fill', v('--text3')).attr('font-size', 9).attr('font-weight', 600).attr('letter-spacing', '1px')
-      .text('FRONTEND');
-  }
-
-  // Link annotations between tiers (right side)
-  const annotGroup = g.append('g').attr('class', 'topo-annotations');
-
-  const rankMap = {};
-  c.tiers.forEach((t, i) => { rankMap[t.id] = i; });
-  rankMap['host'] = c.tiers.length;
-  if (c.feConfig) {
-    c.feConfig.tiers.forEach((t, i) => { rankMap[t.id] = c.tiers.length + 1 + i; });
-  }
-  let storBaseRank = c.tiers.length + 1 + (c.feConfig ? c.feConfig.tiers.length : 0);
-  if (c.storConfig) {
-    rankMap['storage'] = storBaseRank;
-    c.storConfig.tiers.forEach((t, i) => { rankMap[t.id] = storBaseRank + 1 + i; });
-  }
-
-  function drawAnnotation(link, isFE) {
-    let fromRank, toRank, labelText;
-    if (link.to === 'host') {
-      const btId = c.tiers[c.tiers.length - 1].id;
-      fromRank = rankMap[btId];
-      toRank = rankMap['host'];
-      if (isRail) {
-        labelText = '1×' + link.speed + 'G/rail';
-      } else if (isMRC) {
-        const lppn = c.hosts.linksPerNodePerPlane || Math.ceil(c.hosts.linksPerNode / c.planes);
-        labelText = lppn + '×' + link.speed + 'G/plane';
-      } else {
-        labelText = link.bundle + '×' + link.speed + 'G/node';
-      }
-    } else {
-      fromRank = rankMap[link.from];
-      toRank = rankMap[link.to];
-      const bStr = Number.isInteger(link.bundle) ? String(link.bundle) : link.bundle.toFixed(1);
-      labelText = bStr + '×' + link.speed + 'G';
-    }
-    if (fromRank == null || toRank == null) return;
-    const midY = ((fromRank + toRank) / 2) * 160;
-    const ax = maxNodeX + 110;
-
-    const ag = annotGroup.append('g')
-      .attr('transform', 'translate(' + ax + ',' + midY + ')');
-
-    const fillColor = isFE === 'storage' ? '#e8a020' : isFE ? v('--accent') : v('--primary');
-    const txt = ag.append('text')
-      .attr('text-anchor', 'middle').attr('dy', '0.35em')
-      .attr('fill', fillColor).attr('font-size', 11).attr('font-weight', 600)
-      .text(labelText);
-
-    const bx = txt.node().getBBox();
-    const pw = bx.width + 16, ph = bx.height + 10;
-    ag.insert('rect', 'text')
-      .attr('x', -pw / 2).attr('y', -ph / 2)
-      .attr('width', pw).attr('height', ph)
-      .attr('rx', ph / 2)
-      .attr('fill', v('--bg2'))
-      .attr('stroke', v('--border')).attr('stroke-width', 1);
-  }
-
-  for (const link of c.links) {
-    drawAnnotation(link, false);
-  }
-  if (c.feConfig) {
-    for (const link of c.feConfig.links) {
-      drawAnnotation(link, true);
-    }
-  }
-  if (c.storConfig) {
-    for (const link of c.storConfig.links) {
-      drawAnnotation(link, 'storage');
-    }
-  }
-
-  // Draw nodes with drop shadow and fade-in
-  const nodeGroup = g.append('g').attr('class', 'topo-nodes');
-  const nodeGs = nodeGroup.selectAll('g')
-    .data(data.nodes)
-    .join('g')
-    .attr('transform', d => 'translate(' + d.pos.x + ',' + d.pos.y + ')')
-    .style('cursor', 'pointer')
-    .style('opacity', 0);
-
-  // Node fade-in animation
-  nodeGs.transition()
-    .duration(400)
-    .delay((d, i) => 50 + i * 30)
-    .ease(d3.easeCubicOut)
-    .style('opacity', 1);
-
-  // Render text first to measure, then insert rects behind
-  nodeGs.append('text')
-    .attr('text-anchor', 'middle')
-    .attr('dy', '0.35em')
-    .attr('fill', d => nodeTextColor(d))
-    .attr('font-size', d => d.tier === 'host' || d.tier === 'ellipsis' ? 10 : 12)
-    .attr('font-weight', 700)
-    .text(d => d.label);
-
-  nodeGs.each(function(d) {
-    const textEl = d3.select(this).select('text');
-    const bx = textEl.node().getBBox();
-    const padX = 14;
-    const w = bx.width + padX * 2;
-    const h = d.tier === 'host' || d.tier === 'ellipsis' ? 28 : 34;
-    const r = d.tier === 'host' ? h / 2 : 8;
-
-    d3.select(this).insert('rect', 'text')
-      .attr('x', -w / 2).attr('y', -h / 2)
-      .attr('width', w).attr('height', h)
-      .attr('rx', r)
-      .attr('fill', nodeFillColor(d))
-      .attr('stroke', nodeStrokeColor(d))
-      .attr('stroke-width', d.tier === 'ellipsis' ? 1.5 : 2)
-      .attr('stroke-dasharray', d.tier === 'ellipsis' ? '4 3' : 'none')
-      .attr('filter', (d.tier !== 'ellipsis') ? 'url(#node-shadow)' : 'none');
-  });
-
-  // Tooltips + hover highlight/dim
+  // Tooltip
   const tooltip = document.getElementById('cy-tooltip');
+  const is3Tier = lastTopoConfig && lastTopoConfig.tier === 3;
 
-  function highlightNode(nodeId) {
-    const connected = adj[nodeId] || new Set();
-    nodeGs.transition().duration(200)
-      .style('opacity', d => (d.id === nodeId || connected.has(d.id)) ? 1 : 0.08);
-    edgeLines.transition().duration(200)
-      .style('opacity', d => (d.source === nodeId || d.target === nodeId) ? 1 : 0.04);
-    tierLabelGroup.transition().duration(200).style('opacity', 0.15);
-    annotGroup.transition().duration(200).style('opacity', 0.15);
-  }
-
-  function unhighlight() {
-    nodeGs.transition().duration(300).style('opacity', 1);
-    edgeLines.transition().duration(300).style('opacity', 1);
-    tierLabelGroup.transition().duration(300).style('opacity', 1);
-    annotGroup.transition().duration(300).style('opacity', 1);
-  }
-
-  // ── Flow visualization ──
-  function findPath(sourceId, targetId) {
-    const isNonBETier = id => id.startsWith('feLeaf') || id.startsWith('feSpine') || id.includes('-feLeaf-') || id.includes('-feSpine-') || id.startsWith('storage') || id.startsWith('storLeaf') || id.startsWith('storSpine');
-    const visited = new Set([sourceId]);
-    const queue = [[sourceId, [sourceId]]];
-    while (queue.length > 0) {
-      const [current, path] = queue.shift();
-      if (current === targetId) return path;
-      for (const neighbor of (adj[current] || [])) {
-        if (!visited.has(neighbor) && !isNonBETier(neighbor)) {
-          visited.add(neighbor);
-          queue.push([neighbor, [...path, neighbor]]);
-        }
-      }
-    }
-    return null;
-  }
-
-  function classifyPath(path) {
-    const hasFE = path.some(id => id.startsWith('feLeaf') || id.startsWith('feSpine') || id.includes('-feLeaf-') || id.includes('-feSpine-'));
-    if (hasFE) {
-      const hops = path.length - 1;
-      return { type: 'frontend', label: 'Frontend path', hops, detail: hops + ' hops via frontend fabric', color: v('--accent') };
-    }
-
-    const tiers = path.map(id => tierById[id]);
-    const devices = path.filter(id => tierById[id] !== 'host').length;
-    const hasSpine = tiers.includes('spine');
-    const hasAgg = tiers.includes('aggLeaf');
-
-    let type, label, color;
-    if (devices <= 1 && !hasSpine) {
-      type = 'intra-rail'; label = 'Intra-Rail'; color = '#2ecc71';
-    } else if (hasSpine && !hasAgg) {
-      type = 'inter-rail'; label = 'Inter-Rail'; color = '#e67e22';
-    } else if (hasAgg && !hasSpine) {
-      type = 'intra-pod'; label = 'Intra-Pod'; color = '#e67e22';
-    } else if (hasAgg && hasSpine) {
-      type = 'inter-pod'; label = 'Inter-Pod'; color = '#e74c3c';
-    } else {
-      type = 'multi-hop'; label = 'Multi-Hop'; color = '#e67e22';
-    }
-
-    const info = { type, label, hops: devices, color };
-    if (isMRC) {
-      const pathPlanes = path.map(id => planeById[id]).filter(p => p >= 0);
-      const unique = [...new Set(pathPlanes)];
-      if (unique.length === 1) {
-        info.plane = unique[0];
-        info.planeLabel = 'Plane ' + (unique[0] + 1);
-        info.color = RAIL_COLORS[unique[0] % 16];
-      }
-    }
-    return info;
-  }
-
-  function showSelectionRing(nodeId) {
-    nodeGs.each(function(d) {
-      if (d.id === nodeId) {
-        const el = d3.select(this);
-        const rect = el.select('rect');
-        const w = parseFloat(rect.attr('width'));
-        const h = parseFloat(rect.attr('height'));
-        const cx = parseFloat(rect.attr('x')) + w / 2;
-        const cy = parseFloat(rect.attr('y')) + h / 2;
-        const r = Math.max(w, h) / 2 + 8;
-        el.insert('circle', 'rect')
-          .attr('class', 'flow-select-ring')
-          .attr('cx', cx).attr('cy', cy)
-          .attr('r', 0)
-          .attr('fill', 'none')
-          .attr('stroke', '#2ecc71')
-          .attr('stroke-width', 2.5)
-          .attr('stroke-dasharray', '6 3')
-          .transition().duration(300)
-          .attr('r', r);
-      }
-    });
-  }
-
-  function dimForSelection() {
-    nodeGs.transition().duration(200)
-      .style('opacity', d => d.tier === 'host' ? 1 : 0.35);
-    edgeLines.transition().duration(200).style('opacity', 0.12);
-    tierLabelGroup.transition().duration(200).style('opacity', 0.15);
-    annotGroup.transition().duration(200).style('opacity', 0.15);
-  }
-
-  function showFlowPath(path, info) {
-    flowOverlayGroup = g.insert('g', '.topo-nodes').attr('class', 'flow-path-layer');
-    flowInfoGroup = g.append('g').attr('class', 'flow-info');
-
-    nodeGs.transition().duration(200)
-      .style('opacity', d => path.includes(d.id) ? 1 : 0.08);
-    edgeLines.transition().duration(200).style('opacity', 0.04);
-    tierLabelGroup.transition().duration(200).style('opacity', 0.15);
-    annotGroup.transition().duration(200).style('opacity', 0.15);
-
-    const color = info.color;
-    for (let i = 0; i < path.length - 1; i++) {
-      const src = posLookup[path[i]];
-      const tgt = posLookup[path[i + 1]];
-      flowOverlayGroup.append('line')
-        .attr('x1', src.x).attr('y1', src.y)
-        .attr('x2', src.x).attr('y2', src.y)
-        .attr('stroke', color).attr('stroke-width', 4)
-        .attr('stroke-linecap', 'round').attr('stroke-opacity', 0.85)
-        .transition().duration(300).delay(i * 150)
-        .attr('x2', tgt.x).attr('y2', tgt.y);
-    }
-
-    let devNum = 0;
-    path.forEach((nodeId, i) => {
-      const isDevice = tierById[nodeId] !== 'host';
-      nodeGs.each(function(d) {
-        if (d.id === nodeId) {
-          d3.select(this).select('rect')
-            .transition().duration(200)
-            .attr('stroke', color).attr('stroke-width', 3);
-          if (isDevice) {
-            devNum++;
-            const pos = posLookup[nodeId];
-            const dn = devNum;
-            flowInfoGroup.append('circle')
-              .attr('cx', pos.x + 20).attr('cy', pos.y - 20).attr('r', 10)
-              .attr('fill', color).style('opacity', 0)
-              .transition().duration(200).delay(i * 150).style('opacity', 0.9);
-            flowInfoGroup.append('text')
-              .attr('x', pos.x + 20).attr('y', pos.y - 20).attr('dy', '0.35em')
-              .attr('text-anchor', 'middle')
-              .attr('fill', '#fff').attr('font-size', 9).attr('font-weight', 700)
-              .text(dn).style('opacity', 0)
-              .transition().duration(200).delay(i * 150).style('opacity', 1);
-          }
-        }
-      });
-    });
-
-    showPathInfo(path, info, color);
-    startFlowAnimation(path, color);
-  }
-
-  function showPathInfo(path, info, color) {
-    const pathNodes = data.nodes.filter(n => path.includes(n.id));
-    const xs = pathNodes.map(n => n.pos.x);
-    const ys = pathNodes.map(n => n.pos.y);
-    const centerX = (Math.min(...xs) + Math.max(...xs)) / 2;
-    const bottomY = Math.max(...ys) + 80;
-
-    const ig = flowInfoGroup.append('g')
-      .attr('transform', 'translate(' + centerX + ',' + bottomY + ')')
-      .style('opacity', 0);
-
-    const nodeLabels = path.map(id => {
-      const n = data.nodes.find(n => n.id === id);
-      return n ? n.label.split('\n')[0] : id;
-    });
-    const lines = [
-      info.label + ' — ' + info.hops + ' device' + (info.hops !== 1 ? 's' : ''),
-      nodeLabels.join('  →  ')
-    ];
-    if (info.planeLabel) lines.push('via ' + info.planeLabel);
-
-    const lineH = 18;
-    const totalH = lines.length * lineH + 16;
-    const w = Math.max(260, lines[1].length * 7 + 40);
-
-    ig.append('rect')
-      .attr('x', -w / 2).attr('y', -totalH / 2)
-      .attr('width', w).attr('height', totalH)
-      .attr('rx', 10)
-      .attr('fill', isDark ? '#1a1a2e' : '#fff').attr('fill-opacity', 0.95)
-      .attr('stroke', color).attr('stroke-width', 1.5);
-
-    lines.forEach((line, i) => {
-      ig.append('text')
-        .attr('x', 0).attr('y', -totalH / 2 + 16 + i * lineH)
-        .attr('text-anchor', 'middle')
-        .attr('fill', i === 0 ? color : (isDark ? '#aaa' : '#666'))
-        .attr('font-size', i === 0 ? 13 : 10)
-        .attr('font-weight', i === 0 ? 700 : 500)
-        .text(line);
-    });
-
-    ig.transition().duration(400).delay(path.length * 150).style('opacity', 1);
-  }
-
-  function startFlowAnimation(path, color) {
-    const spawnDelay = Math.max(600, path.length * 300);
-    flowAnimTimer = d3.interval(function() {
-      const dot = flowOverlayGroup.append('circle')
-        .attr('r', 5).attr('fill', color).attr('opacity', 0.9)
-        .attr('cx', posLookup[path[0]].x).attr('cy', posLookup[path[0]].y);
-      let t = dot;
-      for (let i = 1; i < path.length; i++) {
-        const p = posLookup[path[i]];
-        t = t.transition().duration(400).ease(d3.easeLinear).attr('cx', p.x).attr('cy', p.y);
-      }
-      t.transition().duration(200).attr('opacity', 0).remove();
-    }, spawnDelay);
-  }
-
-  function clearFlowOverlay() {
-    flowSourceId = null;
-    flowTargetId = null;
-    if (flowAnimTimer) { flowAnimTimer.stop(); flowAnimTimer = null; }
-    if (flowOverlayGroup) { flowOverlayGroup.remove(); flowOverlayGroup = null; }
-    if (flowInfoGroup) { flowInfoGroup.remove(); flowInfoGroup = null; }
-    nodeGs.selectAll('.flow-select-ring').remove();
-    unhighlight();
-  }
-
-  function collapseNICs(instant) {
-    if (!expandedHostId) return;
-    const prevId = expandedHostId;
-    expandedHostId = null;
-    nodeGs.transition().duration(instant ? 0 : 250).style('opacity', 1);
-    edgeLines.transition().duration(instant ? 0 : 300).style('opacity', 1);
-    if (nicOverlayGroup) {
-      const grp = nicOverlayGroup;
-      const edgeLyr = grp._edgeLayer;
-      nicOverlayGroup = null;
-      if (instant) {
-        grp.remove();
-        if (edgeLyr) edgeLyr.remove();
-      } else {
-        const hostPos = posLookup[prevId];
-        if (hostPos) {
-          grp.selectAll('.nic-node')
-            .transition().duration(250).ease(d3.easeCubicIn)
-            .attr('transform', 'translate(' + hostPos.x + ',' + hostPos.y + ')')
-            .style('opacity', 0);
-          if (edgeLyr) edgeLyr.selectAll('.nic-edge')
-            .transition().duration(200)
-            .style('opacity', 0);
-          grp.selectAll('.nic-label, .nic-temp-leaf')
-            .transition().duration(200)
-            .style('opacity', 0);
-          setTimeout(() => { grp.remove(); if (edgeLyr) edgeLyr.remove(); }, 300);
-        } else {
-          grp.remove();
-          if (edgeLyr) edgeLyr.remove();
-        }
-      }
-    }
-    if (!instant) unhighlight();
-  }
-
-  function expandNICs(d) {
-    if (expandedHostId === d.id) { collapseNICs(); return; }
-    if (expandedHostId) collapseNICs(true);
-    expandedHostId = d.id;
-
-    const h = c.hosts;
-    const gpus = h.gpusPerNode || 8;
-    const railCount = c.railCount || gpus;
-    const lpg = h.linksPerGpu || 1;
-    const pl = c.planes || 1;
-    const isBreakout = h.nicBreakout || false;
-    const nicSpeedVal = h.hostSpeedPerPlane || 800;
-    const nicSpeedLabel = nicSpeedVal >= 1600 ? (nicSpeedVal / 1000) + 'T' : nicSpeedVal + 'G';
-    const hostPos = d.pos;
-
-    const nicSpacing = Math.min(36, 280 / Math.max(gpus - 1, 1));
-    const nicRowWidth = (gpus - 1) * nicSpacing;
-    const nicY = hostPos.y + 50;
-    const nicStartX = hostPos.x - nicRowWidth / 2;
-
-    const hostEdges = data.edges.filter(e => (e.target === d.id || e.source === d.id) && !e.fe);
-    const isRailView = currentTopoType === 'rail';
-
-    const railEdges = isRailView
-      ? [...hostEdges].sort((a, b) => {
-          const aId = a.source === d.id ? a.target : a.source;
-          const bId = b.source === d.id ? b.target : b.source;
-          return (parseInt(aId.split('-').pop()) || 0) - (parseInt(bId.split('-').pop()) || 0);
-        })
-      : null;
-
-    highlightNode(d.id);
-    nodeGs.filter(nd => nd.id === d.id).transition().duration(200).style('opacity', 0.3);
-    edgeLines.filter(e => e.target === d.id || e.source === d.id)
-      .transition().duration(200).style('opacity', 0);
-
-    const nicEdgeLayer = g.insert('g', '.topo-nodes').attr('class', 'nic-edge-layer');
-    nicOverlayGroup = g.append('g').attr('class', 'nic-overlay');
-    nicOverlayGroup._edgeLayer = nicEdgeLayer;
-
-    // Build NIC data — determine which plane/leaf each GPU connects to
-    const nics = [];
-    for (let gi = 0; gi < gpus; gi++) {
-      const nicPlanes = [];
-      const railIdx = gi % railCount;
-      if (isRailView && pl > 1) {
-        if (isBreakout || lpg >= pl) {
-          for (let p = 0; p < pl; p++) nicPlanes.push(p);
-        } else {
-          nicPlanes.push(Math.min(pl - 1, Math.floor(railIdx * pl / railCount)));
-        }
-      } else if (pl <= 1) {
-        nicPlanes.push(0);
-      } else if (isBreakout || lpg >= pl) {
-        for (let p = 0; p < pl; p++) nicPlanes.push(p);
-      } else {
-        for (let l = 0; l < lpg; l++) nicPlanes.push((gi * lpg + l) % pl);
-      }
-      nics.push({ idx: gi, railIdx, pos: { x: nicStartX + gi * nicSpacing, y: nicY }, planes: nicPlanes });
-    }
-
-    // Draw lines from each NIC to its connected leaf(s)
-    nics.forEach(nic => {
-      if (isRailView) {
-        nic.planes.forEach(nicPlane => {
-          hostEdges.forEach(edge => {
-            if (isMRC && edge.plane !== nicPlane) return;
-            const leafId = edge.source === d.id ? edge.target : edge.source;
-            const leafPos = posLookup[leafId];
-            if (!leafPos) return;
-            const leafIdx = parseInt(leafId.split('-').pop()) || 0;
-            if (isMRC) {
-              if (typeof edge.railIdx === 'number' && edge.railIdx !== nic.railIdx) return;
-              if (typeof edge.railIdx !== 'number' && leafIdx % railCount !== nic.railIdx) return;
-            } else {
-              if (leafIdx % railCount !== nic.railIdx) return;
-            }
-            const color = RAIL_COLORS[nic.railIdx % RAIL_COLORS.length];
-            nicEdgeLayer.append('line').attr('class', 'nic-edge')
-              .attr('x1', nic.pos.x).attr('y1', nic.pos.y)
-              .attr('x2', nic.pos.x).attr('y2', nic.pos.y)
-              .attr('stroke', color).attr('stroke-width', 1.5).attr('stroke-opacity', 0)
-              .transition().duration(350).delay(50).ease(d3.easeCubicOut)
-              .attr('x2', leafPos.x).attr('y2', leafPos.y).attr('stroke-opacity', 0.6);
-          });
-        });
-      } else {
-        // Fat-tree: all GPUs share the same leaf(s)
-        nic.planes.forEach(planeIdx => {
-          const edge = hostEdges.find(e => e.plane === planeIdx) || hostEdges[0];
-          if (!edge) return;
-          const leafId = edge.source === d.id ? edge.target : edge.source;
-          const leafPos = posLookup[leafId];
-          if (!leafPos) return;
-          const color = isMRC && pl > 1 ? RAIL_COLORS[planeIdx % RAIL_COLORS.length] : (isDark ? '#888' : '#999');
-          nicEdgeLayer.append('line').attr('class', 'nic-edge')
-            .attr('x1', nic.pos.x).attr('y1', nic.pos.y)
-            .attr('x2', nic.pos.x).attr('y2', nic.pos.y)
-            .attr('stroke', color).attr('stroke-width', 1.5).attr('stroke-opacity', 0)
-            .transition().duration(350).delay(50).ease(d3.easeCubicOut)
-            .attr('x2', leafPos.x).attr('y2', leafPos.y).attr('stroke-opacity', 0.6);
-        });
-      }
-    });
-
-    // Frontend links are per server, not per GPU. Draw one bundled connection
-    // for each visible server-to-FE edge instead of duplicating it at every GPU.
-    const feEdges = data.edges.filter(e => (e.target === d.id || e.source === d.id) && e.fe);
-    if (feEdges.length > 0) {
-      feEdges.forEach(edge => {
-        const feLeafId = edge.source === d.id ? edge.target : edge.source;
-        const feLeafPos = posLookup[feLeafId];
-        if (!feLeafPos) return;
-        nicEdgeLayer.append('line').attr('class', 'nic-edge fe-server-edge')
-          .attr('x1', hostPos.x).attr('y1', nicY)
-          .attr('x2', hostPos.x).attr('y2', nicY)
-          .attr('stroke', v('--accent')).attr('stroke-width', Math.min(3, 1 + (edge.bundle || 1) * 0.35)).attr('stroke-opacity', 0)
-          .attr('stroke-dasharray', '4,3')
-          .transition().duration(350).delay(100).ease(d3.easeCubicOut)
-          .attr('x2', feLeafPos.x).attr('y2', feLeafPos.y).attr('stroke-opacity', 0.55);
-      });
-    }
-
-    // Draw GPU circles
-    const nicGs = nicOverlayGroup.selectAll('g.nic-node')
-      .data(nics).join('g').attr('class', 'nic-node')
-      .attr('transform', 'translate(' + hostPos.x + ',' + hostPos.y + ')')
-      .style('opacity', 0);
-
-    nicGs.append('circle').attr('r', 10)
-      .attr('fill', nd => {
-        if (isRailView) { const rc = RAIL_COLORS[nd.railIdx % RAIL_COLORS.length]; return isDark ? shadeColor(rc, 0.55) : tintColor(rc, 0.75); }
-        if (isMRC && pl > 1 && nd.planes.length === 1) return isDark ? shadeColor(RAIL_COLORS[nd.planes[0] % 16], 0.55) : tintColor(RAIL_COLORS[nd.planes[0] % 16], 0.75);
-        return v('--bg3');
-      })
-      .attr('stroke', nd => {
-        if (isRailView) return RAIL_COLORS[nd.railIdx % RAIL_COLORS.length];
-        if (isMRC && pl > 1 && nd.planes.length === 1) return RAIL_COLORS[nd.planes[0] % 16];
-        return v('--border');
-      })
-      .attr('stroke-width', 1.5);
-
-    nicGs.append('text').attr('dy', '0.35em').attr('text-anchor', 'middle')
-      .attr('fill', v('--text2')).attr('font-size', 8).attr('font-weight', 700).text(nd => nd.idx);
-
-    nicGs.transition().duration(350).ease(d3.easeCubicOut)
-      .attr('transform', nd => 'translate(' + nd.pos.x + ',' + nd.pos.y + ')').style('opacity', 1);
-
-    nicOverlayGroup.append('text').attr('class', 'nic-label')
-      .attr('x', hostPos.x).attr('y', nicY + 22).attr('text-anchor', 'middle')
-      .attr('fill', v('--text2')).attr('font-size', 9).attr('font-weight', 600).style('opacity', 0)
-      .text(gpus + ' GPUs · ' + h.linksPerNode + ' backend links · ' + nicSpeedLabel + (isRailView ? ' per rail' : ' per link')
-        + (feEdges.length > 0 ? ' · FE ' + feEdges[0].bundle + '×' + speedLabel(feEdges[0].speed) + '/server' : ''))
-      .transition().duration(350).style('opacity', 1);
-  }
-
-  nodeGs.on('mouseenter', function(event, d) {
+  cyInstance.on('mouseover', 'node', function(evt) {
+    const d = evt.target.data();
     if (d.tier === 'ellipsis') return;
-    if (!expandedHostId) highlightNode(d.id);
     let html = '<strong>' + esc(d.label) + '</strong>';
     if (d.platform) html += '<br>Platform: ' + esc(d.platform);
     if (d.radix) {
@@ -7174,69 +6630,88 @@ function renderTopology() {
     if (d.tier === 'storage') html += '<br>Storage node';
     if (d.tier === 'storLeaf') html += '<br>Storage leaf switch';
     if (d.tier === 'storSpine') html += '<br>Storage spine switch';
-    const conns = d.realConns || (adj[d.id] || new Set()).size;
-    if (conns) html += '<br>Connections: ' + conns;
+    if (d.realConns) html += '<br>Connections: ' + d.realConns;
     tooltip.innerHTML = html;
     tooltip.style.display = 'block';
-    tooltip.style.left = (event.clientX + 15) + 'px';
-    tooltip.style.top = (event.clientY - 10) + 'px';
+    const pos = evt.renderedPosition || evt.position;
+    const rect = container.getBoundingClientRect();
+    tooltip.style.left = (rect.left + pos.x + 15) + 'px';
+    tooltip.style.top = (rect.top + pos.y - 10) + 'px';
   });
 
-  edgeLines.on('mouseenter', function(event, d) {
+  cyInstance.on('mouseover', 'edge', function(evt) {
+    const d = evt.target.data();
     tooltip.innerHTML = '<strong>Link Bundle</strong><br>' + d.bundle + '× ' + d.speed + 'G';
     tooltip.style.display = 'block';
-    tooltip.style.left = (event.clientX + 15) + 'px';
-    tooltip.style.top = (event.clientY - 10) + 'px';
+    const pos = evt.renderedPosition || evt.position;
+    const rect = container.getBoundingClientRect();
+    tooltip.style.left = (rect.left + pos.x + 15) + 'px';
+    tooltip.style.top = (rect.top + pos.y - 10) + 'px';
   });
 
-  svg.on('mousemove', function(event) {
-    if (tooltip.style.display === 'block') {
-      tooltip.style.left = (event.clientX + 15) + 'px';
-      tooltip.style.top = (event.clientY - 10) + 'px';
-    }
-  });
-
-  nodeGs.on('mouseleave', () => {
-    if (!expandedHostId) unhighlight();
+  cyInstance.on('mouseout', 'node, edge', function() {
     tooltip.style.display = 'none';
+    if (!expandedHostId && !flowSourceId) unhighlight();
   });
-  edgeLines.on('mouseleave', () => { tooltip.style.display = 'none'; });
 
-  nodeGs.on('click', function(event, d) {
+  // Hover highlight
+  cyInstance.on('mouseover', 'node', function(evt) {
+    const d = evt.target.data();
+    if (d.tier === 'ellipsis' || expandedHostId || flowSourceId) return;
+    highlightNode(evt.target.id());
+  });
+
+  // Click for flow tracing
+  cyInstance.on('tap', 'node', function(evt) {
+    const d = evt.target.data();
     if (d.tier === 'ellipsis') return;
-    event.stopPropagation();
     if (d.tier !== 'host') return;
+    evt.stopPropagation();
 
+    const nodeId = evt.target.id();
     if (flowSourceId && flowTargetId) {
       clearFlowOverlay();
-    } else if (flowSourceId === d.id) {
+    } else if (flowSourceId === nodeId) {
       clearFlowOverlay();
     } else if (flowSourceId) {
-      flowTargetId = d.id;
-      if (expandedHostId) collapseNICs(true);
+      flowTargetId = nodeId;
+      if (expandedHostId) collapseNICs();
       const path = findPath(flowSourceId, flowTargetId);
       if (path) {
         const info = classifyPath(path);
         showFlowPath(path, info);
       }
     } else {
-      if (expandedHostId) collapseNICs(true);
-      flowSourceId = d.id;
-      showSelectionRing(d.id);
+      if (expandedHostId) collapseNICs();
+      flowSourceId = nodeId;
+      cyInstance.$('#' + CSS.escape(nodeId)).addClass('flow-source');
       dimForSelection();
     }
   });
 
-  nodeGs.on('dblclick', function(event, d) {
-    if (d.tier === 'host') {
-      event.stopPropagation();
-      clearFlowOverlay();
-      expandNICs(d);
+  // Double-click for NIC expansion
+  let lastTapTime = 0;
+  let lastTapNode = null;
+  cyInstance.on('tap', 'node', function(evt) {
+    const now = Date.now();
+    const nodeId = evt.target.id();
+    if (lastTapNode === nodeId && now - lastTapTime < 400) {
+      const d = evt.target.data();
+      if (d.tier === 'host') {
+        clearFlowOverlay();
+        expandNICs(evt.target);
+      }
+      lastTapTime = 0;
+      lastTapNode = null;
+    } else {
+      lastTapTime = now;
+      lastTapNode = nodeId;
     }
   });
 
-  svg.on('click', function(event) {
-    if (event.target === this || event.target === g.node()) {
+  // Background click to clear
+  cyInstance.on('tap', function(evt) {
+    if (evt.target === cyInstance) {
       if (flowSourceId || flowTargetId) {
         clearFlowOverlay();
       } else {
@@ -7246,90 +6721,260 @@ function renderTopology() {
     }
   });
 
+  // ── Helper functions ──
+
+  function highlightNode(nodeId) {
+    const connected = cyInstance.$('#' + CSS.escape(nodeId)).neighborhood().nodes();
+    cyInstance.nodes().addClass('dimmed');
+    cyInstance.edges().addClass('dimmed');
+    cyInstance.$('#' + CSS.escape(nodeId)).removeClass('dimmed').addClass('highlighted');
+    connected.removeClass('dimmed').addClass('highlighted');
+    cyInstance.$('#' + CSS.escape(nodeId)).connectedEdges().removeClass('dimmed').addClass('highlighted');
+  }
+
+  function unhighlight() {
+    if (!cyInstance) return;
+    cyInstance.elements().removeClass('dimmed highlighted flow-node flow-edge flow-source');
+  }
+
+  function dimForSelection() {
+    cyInstance.nodes().forEach(n => {
+      if (n.data('tier') === 'host') return;
+      n.addClass('dimmed');
+    });
+    cyInstance.edges().addClass('dimmed');
+  }
+
+  function findPath(sourceId, targetId) {
+    const isNonBETier = id => {
+      const nd = cyInstance.$('#' + CSS.escape(id));
+      const t = nd.data('tier');
+      return t === 'feLeaf' || t === 'feSpine' || t === 'storage' || t === 'storLeaf' || t === 'storSpine';
+    };
+    const visited = new Set([sourceId]);
+    const queue = [[sourceId, [sourceId]]];
+    while (queue.length > 0) {
+      const [current, path] = queue.shift();
+      if (current === targetId) return path;
+      const neighbors = cyInstance.$('#' + CSS.escape(current)).neighborhood().nodes();
+      neighbors.forEach(n => {
+        const nid = n.id();
+        if (!visited.has(nid) && !isNonBETier(nid)) {
+          visited.add(nid);
+          queue.push([nid, [...path, nid]]);
+        }
+      });
+    }
+    return null;
+  }
+
+  function classifyPath(path) {
+    const tiers = path.map(id => cyInstance.$('#' + CSS.escape(id)).data('tier'));
+    const devices = path.filter(id => cyInstance.$('#' + CSS.escape(id)).data('tier') !== 'host').length;
+    const hasSpine = tiers.includes('spine');
+    const hasAgg = tiers.includes('aggLeaf');
+
+    let type, label, color;
+    if (devices <= 1 && !hasSpine) {
+      type = 'intra-rail'; label = 'Intra-Rail'; color = '#2ecc71';
+    } else if (hasSpine && !hasAgg) {
+      type = 'inter-rail'; label = 'Inter-Rail'; color = '#e67e22';
+    } else if (hasAgg && !hasSpine) {
+      type = 'intra-pod'; label = 'Intra-Pod'; color = '#e67e22';
+    } else if (hasAgg && hasSpine) {
+      type = 'inter-pod'; label = 'Inter-Pod'; color = '#e74c3c';
+    } else {
+      type = 'multi-hop'; label = 'Multi-Hop'; color = '#e67e22';
+    }
+
+    const info = { type, label, hops: devices, color };
+    if (isMRC) {
+      const pathPlanes = path.map(id => cyInstance.$('#' + CSS.escape(id)).data('plane')).filter(p => p >= 0);
+      const unique = [...new Set(pathPlanes)];
+      if (unique.length === 1) {
+        info.plane = unique[0];
+        info.planeLabel = 'Plane ' + (unique[0] + 1);
+        info.color = RAIL_COLORS[unique[0] % 16];
+      }
+    }
+    return info;
+  }
+
+  function showFlowPath(path, info) {
+    unhighlight();
+    cyInstance.nodes().addClass('dimmed');
+    cyInstance.edges().addClass('dimmed');
+
+    for (const nid of path) {
+      const node = cyInstance.$('#' + CSS.escape(nid));
+      node.removeClass('dimmed').addClass('flow-node');
+      node.style('border-color', info.color);
+    }
+
+    for (let i = 0; i < path.length - 1; i++) {
+      const edges = cyInstance.$('#' + CSS.escape(path[i])).edgesWith('#' + CSS.escape(path[i + 1]));
+      if (edges.length > 0) {
+        const e = edges[0];
+        e.removeClass('dimmed').addClass('flow-edge');
+        e.style('line-color', info.color);
+      }
+    }
+  }
+
+  function clearFlowOverlay() {
+    flowSourceId = null;
+    flowTargetId = null;
+    if (flowAnimTimer) { clearInterval(flowAnimTimer); flowAnimTimer = null; }
+    unhighlight();
+    if (cyInstance) {
+      cyInstance.nodes().forEach(n => {
+        n.style('border-color', n.data('strokeColor'));
+      });
+    }
+  }
+
+  function collapseNICs() {
+    if (!expandedHostId || !cyInstance) return;
+    expandedHostId = null;
+    cyInstance.$('.nic-node').remove();
+    cyInstance.$('.nic-edge').remove();
+    unhighlight();
+  }
+
+  function expandNICs(cyNode) {
+    const nodeId = cyNode.id();
+    if (expandedHostId === nodeId) { collapseNICs(); return; }
+    if (expandedHostId) collapseNICs();
+    expandedHostId = nodeId;
+
+    const h = c.hosts;
+    const gpus = h.gpusPerNode || 8;
+    const railCount = c.railCount || gpus;
+    const lpg = h.linksPerGpu || 1;
+    const pl = c.planes || 1;
+    const isBreakout = h.nicBreakout || false;
+    const nicSpeedVal = h.hostSpeedPerPlane || 800;
+    const hostPos = cyNode.position();
+
+    const nicSpacing = Math.min(36, 280 / Math.max(gpus - 1, 1));
+    const nicRowWidth = (gpus - 1) * nicSpacing;
+    const nicY = hostPos.y + 50;
+    const nicStartX = hostPos.x - nicRowWidth / 2;
+
+    highlightNode(nodeId);
+    cyNode.addClass('dimmed');
+    cyNode.connectedEdges().filter(e => !e.data('fe')).addClass('dimmed');
+
+    const isRailView = currentTopoType === 'rail';
+    const hostEdges = cyNode.connectedEdges().filter(e => !e.data('fe') && !e.data('stor'));
+
+    const nicElements = [];
+    for (let gi = 0; gi < gpus; gi++) {
+      const railIdx = gi % railCount;
+      const nx = nicStartX + gi * nicSpacing;
+      let fill = v('--bg3');
+      let stroke = v('--border');
+      if (isRailView) {
+        const rc = RAIL_COLORS[railIdx % RAIL_COLORS.length];
+        fill = isDark ? shadeColor(rc, 0.55) : tintColor(rc, 0.75);
+        stroke = rc;
+      } else if (isMRC && pl > 1) {
+        const planeIdx = (isBreakout || lpg >= pl) ? 0 : ((gi * lpg) % pl);
+        fill = isDark ? shadeColor(RAIL_COLORS[planeIdx % 16], 0.55) : tintColor(RAIL_COLORS[planeIdx % 16], 0.75);
+        stroke = RAIL_COLORS[planeIdx % 16];
+      }
+
+      nicElements.push({
+        group: 'nodes',
+        data: {
+          id: 'nic-' + gi,
+          label: '' + gi,
+          tier: 'nic',
+          fillColor: fill,
+          strokeColor: stroke,
+          textColor: v('--text2'),
+          fontSize: 8,
+          nodeWidth: 20,
+          nodeHeight: 20,
+          borderStyle: 'solid',
+        },
+        position: { x: nx, y: nicY },
+        classes: 'nic-node'
+      });
+
+      hostEdges.forEach(edge => {
+        const leafId = edge.source().id() === nodeId ? edge.target().id() : edge.source().id();
+        const leafNode = cyInstance.$('#' + CSS.escape(leafId));
+        if (!leafNode.length) return;
+
+        if (isRailView) {
+          const leafIdx = parseInt(leafId.split('-').pop()) || 0;
+          const edgeRailIdx = edge.data('railIdx');
+          if (isMRC) {
+            if (typeof edgeRailIdx === 'number' && edgeRailIdx >= 0 && edgeRailIdx !== railIdx) return;
+            if ((typeof edgeRailIdx !== 'number' || edgeRailIdx < 0) && leafIdx % railCount !== railIdx) return;
+          } else {
+            if (leafIdx % railCount !== railIdx) return;
+          }
+          const color = RAIL_COLORS[railIdx % RAIL_COLORS.length];
+          nicElements.push({
+            group: 'edges',
+            data: {
+              id: 'nic-edge-' + gi + '-' + leafId,
+              source: 'nic-' + gi,
+              target: leafId,
+              edgeColor: color,
+              weight: 1.5,
+            },
+            classes: 'nic-edge'
+          });
+        } else {
+          const color = isMRC && pl > 1 ? RAIL_COLORS[((isBreakout || lpg >= pl) ? edge.data('plane') : ((gi * lpg) % pl)) % RAIL_COLORS.length] : (isDark ? '#888' : '#999');
+          nicElements.push({
+            group: 'edges',
+            data: {
+              id: 'nic-edge-' + gi + '-' + leafId + '-' + Math.random().toString(36).slice(2, 6),
+              source: 'nic-' + gi,
+              target: leafId,
+              edgeColor: color,
+              weight: 1.5,
+            },
+            classes: 'nic-edge'
+          });
+        }
+      });
+    }
+
+    cyInstance.add(nicElements);
+  }
+
   setTimeout(() => fitTopology(), 100);
-  setTimeout(() => fitTopology(), 800);
 }
 
 function fitTopology() {
-  if (!d3Svg || !d3Zoom) return;
-  const g = d3Svg.select('.topo-canvas');
-  const bbox = g.node().getBBox();
-  const container = document.getElementById('cy-container');
-  const cw = container.clientWidth, ch = container.clientHeight;
-  const pad = 60;
-  const scale = Math.min(
-    (cw - pad * 2) / (bbox.width || 1),
-    (ch - pad * 2) / (bbox.height || 1),
-    1.5
-  );
-  const tx = cw / 2 - (bbox.x + bbox.width / 2) * scale;
-  const ty = ch / 2 - (bbox.y + bbox.height / 2) * scale;
-  d3Svg.transition().duration(300).call(
-    d3Zoom.transform,
-    d3.zoomIdentity.translate(tx, ty).scale(scale)
-  );
+  if (!cyInstance) return;
+  cyInstance.fit(undefined, 40);
 }
 
 function exportTopoSVG() {
-  if (!d3Svg) return;
-  const svgEl = d3Svg.node().cloneNode(true);
-  const bbox = d3Svg.select('.topo-canvas').node().getBBox();
-  const pad = 40;
-  svgEl.setAttribute('viewBox', (bbox.x - pad) + ' ' + (bbox.y - pad) + ' ' + (bbox.width + pad * 2) + ' ' + (bbox.height + pad * 2));
-  svgEl.setAttribute('width', bbox.width + pad * 2);
-  svgEl.setAttribute('height', bbox.height + pad * 2);
-  svgEl.querySelector('.topo-canvas')?.removeAttribute('transform');
-  const styles = getComputedStyle(document.documentElement);
-  const bg = styles.getPropertyValue('--bg').trim() || '#fff';
-  const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-  rect.setAttribute('x', bbox.x - pad); rect.setAttribute('y', bbox.y - pad);
-  rect.setAttribute('width', bbox.width + pad * 2); rect.setAttribute('height', bbox.height + pad * 2);
-  rect.setAttribute('fill', bg);
-  svgEl.insertBefore(rect, svgEl.firstChild);
-  const blob = new Blob([new XMLSerializer().serializeToString(svgEl)], { type: 'image/svg+xml' });
+  if (!cyInstance) return;
+  const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() || '#fff';
+  const dataUrl = cyInstance.png({ full: true, scale: 3, bg: bg });
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'topology.svg';
+  a.href = dataUrl;
+  a.download = 'topology.png';
   a.click();
-  URL.revokeObjectURL(a.href);
 }
 
 function exportTopoPNG() {
-  if (!d3Svg) return;
-  const svgEl = d3Svg.node().cloneNode(true);
-  const bbox = d3Svg.select('.topo-canvas').node().getBBox();
-  const pad = 40;
-  const w = Math.round(bbox.width + pad * 2);
-  const h = Math.round(bbox.height + pad * 2);
-  svgEl.setAttribute('viewBox', (bbox.x - pad) + ' ' + (bbox.y - pad) + ' ' + w + ' ' + h);
-  svgEl.setAttribute('width', w * 2);
-  svgEl.setAttribute('height', h * 2);
-  svgEl.querySelector('.topo-canvas')?.removeAttribute('transform');
-  const styles = getComputedStyle(document.documentElement);
-  const bg = styles.getPropertyValue('--bg').trim() || '#fff';
-  const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-  rect.setAttribute('x', bbox.x - pad); rect.setAttribute('y', bbox.y - pad);
-  rect.setAttribute('width', w); rect.setAttribute('height', h);
-  rect.setAttribute('fill', bg);
-  svgEl.insertBefore(rect, svgEl.firstChild);
-  const xml = new XMLSerializer().serializeToString(svgEl);
-  const img = new Image();
-  img.onload = function() {
-    const canvas = document.createElement('canvas');
-    canvas.width = w * 2; canvas.height = h * 2;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(img, 0, 0);
-    canvas.toBlob(function(blob) {
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = 'topology.png';
-      a.click();
-      URL.revokeObjectURL(a.href);
-    }, 'image/png');
-  };
-  img.src = 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(xml)));
+  if (!cyInstance) return;
+  const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() || '#fff';
+  const dataUrl = cyInstance.png({ full: true, scale: 2, bg: bg });
+  const a = document.createElement('a');
+  a.href = dataUrl;
+  a.download = 'topology.png';
+  a.click();
 }
-
 function buildSlideSVG() {
   const r = window.lastCalcResults;
   if (!r) return null;
